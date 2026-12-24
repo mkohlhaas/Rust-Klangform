@@ -6,3 +6,8 @@ edition = "2021"
 [dependencies]
 hound = "3.5"
 serde = { version = "1.0", features = ["derive"] }
+crfmnes = "1.0"
+rayon = "1.10"
+realfft = "3.4"
+nalgebra = "0.33"
+rand = "0.8"

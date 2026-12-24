@@ -11,4 +11,5 @@ dsp-core = { path = "../dsp-core" }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 egui = "0.31"
+rfd = "0.15"
 triple_buffer = "7.0"

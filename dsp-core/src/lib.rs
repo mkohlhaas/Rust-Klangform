@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 
 pub const SAMPLE_RATE: f32 = 44100.0;
+pub const NUM_MODES: usize = 48;
+/// 3 global exciter params + 3 per-mode params (freq_detune, decay, gain)
+pub const NUM_PARAMS: usize = 3 + NUM_MODES * 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Mode {
@@ -289,6 +292,8 @@ pub fn save_wav_mono(path: &str, samples: &[f32], sample_rate: f32) {
     }
     writer.finalize().unwrap();
 }
+
+pub mod solver;
 
 pub fn save_wav_stereo(path: &str, samples: &[(f32, f32)], sample_rate: f32) {
     let spec = hound::WavSpec {

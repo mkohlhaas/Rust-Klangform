@@ -2,6 +2,8 @@ use dsp_core::{ModalProfile, ModalVoice, MorphBank, SAMPLE_RATE, VoiceControlBlo
 use egui;
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, EguiState};
+use rfd::FileDialog;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use triple_buffer::{Input, Output, TripleBuffer};
 
@@ -43,7 +45,7 @@ struct ModalPluginParams {
 impl Default for ModalPluginParams {
     fn default() -> Self {
         Self {
-            editor_state: EguiState::from_size(600, 400),
+            editor_state: EguiState::from_size(700, 500),
 
             inharmonicity: FloatParam::new(
                 "Inharmonicity",
@@ -111,7 +113,6 @@ impl Default for ModalPluginParams {
     }
 }
 
-/// Per-voice slot tracking
 #[derive(Clone, Copy, Default)]
 struct VoiceSlot {
     note: u8,
@@ -124,10 +125,13 @@ pub struct ModalResynthPlugin {
     voices: Vec<ModalVoice>,
     slots: [VoiceSlot; NUM_VOICES],
     note_counter: u64,
-    active_bank: MorphBank,
+    current_bank: Arc<Mutex<MorphBank>>, // shared current bank state (editor + audio thread)
     morphed_profile: ModalProfile,
     bank_rx: Output<MorphBank>,
     bank_tx: Arc<Mutex<Input<MorphBank>>>,
+    solver_state: Arc<Mutex<dsp_core::solver::SolverUiState>>,
+    cancel_flag: Arc<AtomicBool>,
+    target_corner: Arc<Mutex<usize>>, // 0=A, 1=B, 2=C, 3=D
 }
 
 impl Default for ModalResynthPlugin {
@@ -145,10 +149,13 @@ impl Default for ModalResynthPlugin {
             voices,
             slots: [VoiceSlot::default(); NUM_VOICES],
             note_counter: 0,
-            active_bank: bank,
+            current_bank: Arc::new(Mutex::new(bank.clone())),
             morphed_profile: first_corner,
             bank_rx: rx,
             bank_tx: Arc::new(Mutex::new(tx)),
+            solver_state: Arc::new(Mutex::new(dsp_core::solver::SolverUiState::default())),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            target_corner: Arc::new(Mutex::new(0)),
         }
     }
 }
@@ -157,12 +164,10 @@ impl ModalResynthPlugin {
     fn allocate_voice(&mut self, note: u8) -> usize {
         self.note_counter += 1;
 
-        // Reuse same note if already ringing
         if let Some(idx) = self.slots.iter().position(|s| s.active && s.note == note) {
             self.slots[idx].age = self.note_counter;
             return idx;
         }
-        // Find idle voice
         if let Some(idx) = self.slots.iter().position(|s| !s.active) {
             self.slots[idx] = VoiceSlot {
                 note,
@@ -171,7 +176,6 @@ impl ModalResynthPlugin {
             };
             return idx;
         }
-        // Steal oldest voice
         let oldest_idx = self
             .slots
             .iter()
@@ -228,9 +232,6 @@ impl Plugin for ModalResynthPlugin {
         _context: &mut impl InitContext<Self>,
     ) -> bool {
         let sr = buffer_config.sample_rate;
-        // Re-create voices at the actual sample rate
-        // Note: ModalVoice uses SAMPLE_RATE const; for now we assume 44.1k
-        // In production, ModalVoice should take sample_rate into account properly
         let _ = sr;
         self.voices = (0..NUM_VOICES)
             .map(|_| ModalVoice::new(&self.morphed_profile, SAMPLE_RATE))
@@ -240,78 +241,328 @@ impl Plugin for ModalResynthPlugin {
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         let params = self.params.clone();
+        let solver_state = self.solver_state.clone();
+        let cancel_flag = self.cancel_flag.clone();
+        let bank_tx = self.bank_tx.clone();
+        let current_bank = self.current_bank.clone();
+        let target_corner = self.target_corner.clone();
 
         create_egui_editor(
             self.params.editor_state.clone(),
             (),
             |_, _| {},
             move |egui_ctx, setter, _state| {
+                if let Ok(st) = solver_state.lock() {
+                    if st.is_running {
+                        egui_ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    }
+                }
+
+                let dropped_wav = egui_ctx.input(|i| {
+                    i.raw.dropped_files.iter().find_map(|f| {
+                        f.path.as_ref().filter(|p| {
+                            p.extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.eq_ignore_ascii_case("wav"))
+                                .unwrap_or(false)
+                        }).cloned()
+                    })
+                });
+
+                if let Some(wav_path) = dropped_wav {
+                    cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    let new_cancel = Arc::new(AtomicBool::new(false));
+                    cancel_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let cancel_clone = new_cancel.clone();
+
+                    if let Ok(mut st) = solver_state.lock() {
+                        *st = dsp_core::solver::SolverUiState {
+                            is_running: true,
+                            sample_name: wav_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("sample.wav")
+                                .to_string(),
+                            progress: 0.0,
+                            best_loss: f64::INFINITY,
+                            strands: Default::default(),
+                            selected_node: None,
+                        };
+                    }
+
+                    let bank_tx_clone = bank_tx.clone();
+                    let state_clone = solver_state.clone();
+                    let current_bank_clone = current_bank.clone();
+
+                    dsp_core::solver::spawn_background_solver(
+                        &wav_path,
+                        state_clone,
+                        cancel_clone,
+                        move |prof| {
+                            if let Ok(mut tx) = bank_tx_clone.lock() {
+                                let mut bank = (*tx.input_buffer()).clone();
+                                bank.corners = [
+                                    prof.clone(),
+                                    prof.clone(),
+                                    prof.clone(),
+                                    prof.clone(),
+                                ];
+                                bank.labels = [
+                                    "Instant".into(),
+                                    "Instant".into(),
+                                    "Instant".into(),
+                                    "Instant".into(),
+                                ];
+                                tx.publish();
+                            }
+                            if let Ok(mut cb) = current_bank_clone.lock() {
+                                *cb = bank_all_corners(prof.clone());
+                            }
+                        },
+                    );
+                }
+
                 egui::CentralPanel::default().show(egui_ctx, |ui| {
                     ui.heading("Klangform");
                     ui.label("Physical Modal Synthesizer • CLAP");
                     ui.separator();
 
-                    // Morph pad
-                    ui.group(|ui| {
-                        ui.label("2D Morph Pad");
-                        let pad_size = egui::vec2(200.0, 200.0);
-                        let (rect, response) =
-                            ui.allocate_exact_size(pad_size, egui::Sense::click_and_drag());
-                        let painter = ui.painter_at(rect);
+                    ui.horizontal(|ui| {
+                        if ui.button("Browse .WAV…").clicked() {
+                            if let Some(path) = FileDialog::new()
+                                .add_filter("WAV Audio", &["wav"])
+                                .pick_file()
+                            {
+                                cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                                let new_cancel = Arc::new(AtomicBool::new(false));
+                                cancel_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                                let cancel_clone = new_cancel.clone();
 
-                        // Draw corners
-                        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(30, 35, 40));
-                        painter.rect_stroke(
-                            rect,
-                            4.0,
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(80, 90, 100)),
-                            egui::StrokeKind::Middle,
-                        );
+                                if let Ok(mut st) = solver_state.lock() {
+                                    *st = dsp_core::solver::SolverUiState {
+                                        is_running: true,
+                                        sample_name: path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("sample.wav")
+                                            .to_string(),
+                                        progress: 0.0,
+                                        best_loss: f64::INFINITY,
+                                        strands: Default::default(),
+                                        selected_node: None,
+                                    };
+                                }
 
-                        let corner_labels = ["A", "B", "C", "D"];
-                        let corner_positions = [
-                            egui::pos2(rect.left() + 8.0, rect.top() + 4.0),
-                            egui::pos2(rect.right() - 12.0, rect.top() + 4.0),
-                            egui::pos2(rect.left() + 8.0, rect.bottom() - 16.0),
-                            egui::pos2(rect.right() - 12.0, rect.bottom() - 16.0),
-                        ];
-                        for (label, pos) in corner_labels.iter().zip(corner_positions.iter()) {
-                            painter.text(
-                                *pos,
-                                egui::Align2::LEFT_TOP,
-                                label,
-                                egui::FontId::proportional(12.0),
-                                egui::Color32::from_rgb(150, 160, 170),
-                            );
-                        }
+                                let bank_tx_clone = bank_tx.clone();
+                                let state_clone = solver_state.clone();
+                                let current_bank_clone = current_bank.clone();
 
-                        // Draw morph puck
-                        let mx = params.morph_x.value();
-                        let my = params.morph_y.value();
-                        let puck_pos = egui::pos2(
-                            rect.left() + mx * rect.width(),
-                            rect.top() + my * rect.height(),
-                        );
-                        painter.circle_filled(puck_pos, 7.0, egui::Color32::from_rgb(80, 200, 120));
-
-                        // Handle drag
-                        if response.dragged() || response.clicked() {
-                            if let Some(pos) = response.interact_pointer_pos() {
-                                let nx = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                                let ny = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
-                                setter.begin_set_parameter(&params.morph_x);
-                                setter.set_parameter(&params.morph_x, nx);
-                                setter.end_set_parameter(&params.morph_x);
-                                setter.begin_set_parameter(&params.morph_y);
-                                setter.set_parameter(&params.morph_y, ny);
-                                setter.end_set_parameter(&params.morph_y);
+                                dsp_core::solver::spawn_background_solver(
+                                    &path,
+                                    state_clone,
+                                    cancel_clone,
+                                    move |prof| {
+                                        if let Ok(mut tx) = bank_tx_clone.lock() {
+                                            let mut bank = (*tx.input_buffer()).clone();
+                                            bank.corners = [
+                                                prof.clone(),
+                                                prof.clone(),
+                                                prof.clone(),
+                                                prof.clone(),
+                                            ];
+                                            bank.labels = [
+                                                "Instant".into(),
+                                                "Instant".into(),
+                                                "Instant".into(),
+                                                "Instant".into(),
+                                            ];
+                                            tx.publish();
+                                        }
+                                        if let Ok(mut cb) = current_bank_clone.lock() {
+                                            *cb = bank_all_corners(prof.clone());
+                                        }
+                                    },
+                                );
                             }
                         }
+                        ui.separator();
+                        ui.label("Drag & drop any .WAV onto the window to evolve a physical model.");
+                    });
+
+                    if let Ok(st) = solver_state.lock() {
+                        if st.is_running {
+                            ui.group(|ui| {
+                                ui.label(format!("Target: {}", st.sample_name));
+                                ui.add(egui::ProgressBar::new(st.progress).show_percentage());
+                                ui.label(format!("Best loss: {:.4}", st.best_loss));
+                            });
+                        } else if !st.sample_name.is_empty() {
+                            ui.label(format!(
+                                "Evolution complete: {} (loss: {:.4})",
+                                st.sample_name, st.best_loss
+                            ));
+                        }
+                    }
+
+                    ui.separator();
+
+                    ui.columns(2, |cols| {
+                        cols[0].group(|ui| {
+                            ui.label("CR-FM-NES Evolution Strands");
+                            if let Ok(st) = solver_state.lock() {
+                                if st.sample_name.is_empty() && !st.is_running {
+                                    ui.label("Drag & drop a .WAV file to begin evolution.");
+                                } else {
+                                    let strand_names = ["Harmonic", "Balanced", "Transient", "Wild"];
+                                    ui.columns(4, |strand_cols| {
+                                        for s_idx in 0..4 {
+                                            strand_cols[s_idx].vertical(|ui| {
+                                                ui.label(strand_names[s_idx]);
+                                                ui.separator();
+
+                                                for (n_idx, node) in
+                                                    st.strands[s_idx].iter().enumerate().rev()
+                                                {
+                                                    let is_selected =
+                                                        st.selected_node == Some((s_idx, n_idx));
+                                                    let label = format!("G{}", node.generation);
+                                                    let btn = egui::Button::new(label)
+                                                        .fill(if is_selected {
+                                                            egui::Color32::from_rgb(70, 160, 110)
+                                                        } else {
+                                                            egui::Color32::from_rgb(45, 50, 60)
+                                                        });
+
+                                                    if ui
+                                                        .add(btn)
+                                                        .on_hover_text(format!("Loss: {:.4}", node.loss))
+                                                        .clicked()
+                                                    {
+                                                        let corner = *target_corner.lock().unwrap();
+                                                        if let Ok(mut cb) = current_bank.lock() {
+                                                            cb.corners[corner] = node.profile.clone();
+                                                            cb.labels[corner] = format!(
+                                                                "S{}G{}",
+                                                                s_idx + 1,
+                                                                node.generation
+                                                            );
+                                                            let bank_to_send = cb.clone();
+                                                            if let Ok(mut tx) = bank_tx.lock() {
+                                                                *tx.input_buffer() = bank_to_send;
+                                                                tx.publish();
+                                                            }
+                                                        }
+
+                                                        let (cx, cy) = match corner {
+                                                            0 => (0.0, 0.0),
+                                                            1 => (1.0, 0.0),
+                                                            2 => (0.0, 1.0),
+                                                            _ => (1.0, 1.0),
+                                                        };
+                                                        setter.begin_set_parameter(
+                                                            &params.morph_x,
+                                                        );
+                                                        setter.set_parameter(
+                                                            &params.morph_x,
+                                                            cx,
+                                                        );
+                                                        setter.end_set_parameter(
+                                                            &params.morph_x,
+                                                        );
+                                                        setter.begin_set_parameter(
+                                                            &params.morph_y,
+                                                        );
+                                                        setter.set_parameter(
+                                                            &params.morph_y,
+                                                            cy,
+                                                        );
+                                                        setter.end_set_parameter(
+                                                            &params.morph_y,
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
+                            }
+                        });
+
+                        cols[1].group(|ui| {
+                            ui.label("Assign clicked node to:");
+                            ui.horizontal(|ui| {
+                                let corner_names = ["A", "B", "C", "D"];
+                                for (c_idx, name) in corner_names.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(*target_corner.lock().unwrap() == c_idx, *name)
+                                        .clicked()
+                                    {
+                                        *target_corner.lock().unwrap() = c_idx;
+                                    }
+                                }
+                            });
+
+                            ui.separator();
+                            ui.label("2D Morph Pad");
+                            let pad_size = egui::vec2(200.0, 200.0);
+                            let (rect, response) =
+                                ui.allocate_exact_size(pad_size, egui::Sense::click_and_drag());
+                            let painter = ui.painter_at(rect);
+
+                            painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(30, 35, 40));
+                            painter.rect_stroke(
+                                rect,
+                                4.0,
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(80, 90, 100)),
+                                egui::StrokeKind::Middle,
+                            );
+
+                            let corner_labels = ["A", "B", "C", "D"];
+                            let corner_positions = [
+                                egui::pos2(rect.left() + 8.0, rect.top() + 4.0),
+                                egui::pos2(rect.right() - 12.0, rect.top() + 4.0),
+                                egui::pos2(rect.left() + 8.0, rect.bottom() - 16.0),
+                                egui::pos2(rect.right() - 12.0, rect.bottom() - 16.0),
+                            ];
+                            for (label, pos) in corner_labels.iter().zip(corner_positions.iter()) {
+                                painter.text(
+                                    *pos,
+                                    egui::Align2::LEFT_TOP,
+                                    label,
+                                    egui::FontId::proportional(12.0),
+                                    egui::Color32::from_rgb(150, 160, 170),
+                                );
+                            }
+
+                            let mx = params.morph_x.value();
+                            let my = params.morph_y.value();
+                            let puck_pos = egui::pos2(
+                                rect.left() + mx * rect.width(),
+                                rect.top() + my * rect.height(),
+                            );
+                            painter.circle_filled(puck_pos, 7.0, egui::Color32::from_rgb(80, 200, 120));
+
+                            if response.dragged() || response.clicked() {
+                                if let Some(pos) = response.interact_pointer_pos() {
+                                    let nx =
+                                        ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                                    let ny =
+                                        ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                                    setter.begin_set_parameter(&params.morph_x);
+                                    setter.set_parameter(&params.morph_x, nx);
+                                    setter.end_set_parameter(&params.morph_x);
+                                    setter.begin_set_parameter(&params.morph_y);
+                                    setter.set_parameter(&params.morph_y, ny);
+                                    setter.end_set_parameter(&params.morph_y);
+                                }
+                            }
+                        });
                     });
 
                     ui.separator();
 
-                    // Parameter sliders
                     ui.add(nih_plug_egui::widgets::ParamSlider::for_param(
                         &params.inharmonicity,
                         setter,
@@ -351,16 +602,16 @@ impl Plugin for ModalResynthPlugin {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        // Check for new morph bank from background thread
         if self.bank_rx.update() {
-            self.active_bank = self.bank_rx.output_buffer().clone();
+            if let Ok(mut cb) = self.current_bank.lock() {
+                *cb = self.bank_rx.output_buffer().clone();
+            }
         }
 
         let ctrl = self.build_control_block();
 
-        // Recompute morphed profile from bank + XY position
         ModalProfile::interpolate_bilinear_into(
-            &self.active_bank,
+            &self.current_bank.lock().unwrap(),
             self.params.morph_x.value(),
             self.params.morph_y.value(),
             &mut self.morphed_profile,
@@ -369,7 +620,6 @@ impl Plugin for ModalResynthPlugin {
         let mut next_event = context.next_event();
 
         for (sample_idx, mut channel_samples) in buffer.iter_samples().enumerate() {
-            // Control-rate update every 32 samples
             if (sample_idx & 31) == 0 {
                 for voice in &mut self.voices {
                     if voice.is_active {
@@ -378,7 +628,6 @@ impl Plugin for ModalResynthPlugin {
                 }
             }
 
-            // Process MIDI events
             while let Some(event) = next_event {
                 if event.timing() > sample_idx as u32 {
                     break;
@@ -387,7 +636,6 @@ impl Plugin for ModalResynthPlugin {
                 match event {
                     NoteEvent::NoteOn { note, velocity, .. } => {
                         let idx = self.allocate_voice(note);
-
                         self.voices[idx].note_on(&self.morphed_profile, velocity);
                         self.slots[idx].note = note;
                         self.slots[idx].age = self.note_counter;
@@ -405,11 +653,9 @@ impl Plugin for ModalResynthPlugin {
                     }
                     _ => {}
                 }
-
                 next_event = context.next_event();
             }
 
-            // Mix voices
             let mut mix_l = 0.0_f32;
             let mut mix_r = 0.0_f32;
             for voice in &mut self.voices {
@@ -445,3 +691,20 @@ impl ClapPlugin for ModalResynthPlugin {
 }
 
 nih_export_clap!(ModalResynthPlugin);
+
+fn bank_all_corners(profile: ModalProfile) -> MorphBank {
+    MorphBank {
+        corners: [
+            profile.clone(),
+            profile.clone(),
+            profile.clone(),
+            profile,
+        ],
+        labels: [
+            "Instant".into(),
+            "Instant".into(),
+            "Instant".into(),
+            "Instant".into(),
+        ],
+    }
+}
