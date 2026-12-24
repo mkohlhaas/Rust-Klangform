@@ -10,5 +10,5 @@ crate-type = ["cdylib"]
 dsp-core = { path = "../dsp-core" }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
-rfd = "0.15"
+egui = "0.31"
 triple_buffer = "7.0"

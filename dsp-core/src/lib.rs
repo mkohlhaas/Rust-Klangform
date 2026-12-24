@@ -154,7 +154,7 @@ pub struct ModalVoice {
     gains_r: Vec<f32>,
     quad_spread: f32,
     mallet: MalletExciter,
-    is_active: bool,
+    pub is_active: bool,
     release_damping: f32,
 }
 
@@ -303,4 +303,165 @@ pub fn save_wav_stereo(path: &str, samples: &[(f32, f32)], sample_rate: f32) {
         writer.write_sample(r.clamp(-1.0, 1.0)).unwrap();
     }
     writer.finalize().unwrap();
+}
+
+/// Four-corner morph bank. Corner order:
+/// [0] = Top-Left (0,0), [1] = Top-Right (1,0),
+/// [2] = Bottom-Left (0,1), [3] = Bottom-Right (1,1)
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MorphBank {
+    pub corners: [ModalProfile; 4],
+    pub labels: [String; 4],
+}
+
+impl Default for MorphBank {
+    fn default() -> Self {
+        let bell = ModalProfile::default();
+        Self {
+            corners: [bell.clone(), bell.clone(), bell.clone(), bell],
+            labels: ["A".into(), "B".into(), "C".into(), "D".into()],
+        }
+    }
+}
+
+impl ModalProfile {
+    /// Bilinear interpolation across 4 corner profiles.
+    /// x = 0..1 (left to right), y = 0..1 (top to bottom)
+    /// Frequencies/decays interpolate logarithmically; gains linearly.
+    pub fn interpolate_bilinear_into(bank: &MorphBank, x: f32, y: f32, out: &mut ModalProfile) {
+        let [a, b, c, d] = &bank.corners;
+        let x = x.clamp(0.0, 1.0);
+        let y = y.clamp(0.0, 1.0);
+
+        let w_a = (1.0 - x) * (1.0 - y);
+        let w_b = x * (1.0 - y);
+        let w_c = (1.0 - x) * y;
+        let w_d = x * y;
+
+        let lin = |va: f32, vb: f32, vc: f32, vd: f32| -> f32 {
+            va * w_a + vb * w_b + vc * w_c + vd * w_d
+        };
+
+        let log = |va: f32, vb: f32, vc: f32, vd: f32| -> f32 {
+            (va.max(1e-5).ln() * w_a
+                + vb.max(1e-5).ln() * w_b
+                + vc.max(1e-5).ln() * w_c
+                + vd.max(1e-5).ln() * w_d)
+                .exp()
+        };
+
+        out.root_freq_hz = log(a.root_freq_hz, b.root_freq_hz, c.root_freq_hz, d.root_freq_hz);
+        out.mallet_cutoff_hz = log(
+            a.mallet_cutoff_hz,
+            b.mallet_cutoff_hz,
+            c.mallet_cutoff_hz,
+            d.mallet_cutoff_hz,
+        );
+        out.strike_noise_mix = lin(
+            a.strike_noise_mix,
+            b.strike_noise_mix,
+            c.strike_noise_mix,
+            d.strike_noise_mix,
+        );
+        out.exciter_gain = lin(a.exciter_gain, b.exciter_gain, c.exciter_gain, d.exciter_gain);
+
+        let n = out.modes.len().min(a.modes.len()).min(b.modes.len()).min(c.modes.len()).min(d.modes.len());
+        for i in 0..n {
+            out.modes[i].freq_hz = log(
+                a.modes[i].freq_hz,
+                b.modes[i].freq_hz,
+                c.modes[i].freq_hz,
+                d.modes[i].freq_hz,
+            );
+            out.modes[i].decay_sec = log(
+                a.modes[i].decay_sec,
+                b.modes[i].decay_sec,
+                c.modes[i].decay_sec,
+                d.modes[i].decay_sec,
+            );
+            out.modes[i].gain = lin(
+                a.modes[i].gain,
+                b.modes[i].gain,
+                c.modes[i].gain,
+                d.modes[i].gain,
+            );
+        }
+    }
+}
+
+/// Real-time control block applied at note-on and control-rate updates.
+#[derive(Clone, Copy, Debug)]
+pub struct VoiceControlBlock {
+    pub detune_cents: f32,
+    pub decay_scale: f32,
+    pub key_damp: f32,
+    pub stereo_width: f32,
+    pub inharmonicity: f32,
+}
+
+impl Default for VoiceControlBlock {
+    fn default() -> Self {
+        Self {
+            detune_cents: 0.0,
+            decay_scale: 1.0,
+            key_damp: 0.45,
+            stereo_width: 0.65,
+            inharmonicity: 1.0,
+        }
+    }
+}
+
+impl ModalVoice {
+    /// Update control parameters without recreating the voice.
+    /// Called at note-on and at control rate (~32 samples) for smooth glides.
+    pub fn update_controls(&mut self, profile: &ModalProfile, ctrl: VoiceControlBlock, snap: bool) {
+        // Apply inharmonicity warp to mode frequencies around root
+        let root = profile.root_freq_hz.max(20.0);
+        let nyquist = self.sample_rate * 0.45;
+
+        for (i, mode) in profile.modes.iter().enumerate() {
+            if i >= self.z_re.len() {
+                break;
+            }
+
+            // Warp ratio around 1.0 using inharmonicity
+            let ratio = mode.freq_hz / root;
+            let warped = 1.0 + (ratio - 1.0) * ctrl.inharmonicity;
+            let freq = (root * warped).clamp(15.0, nyquist);
+
+            let omega = 2.0 * PI * freq / self.sample_rate;
+
+            // Decay scaling: higher pitches decay faster with key_damp
+            let pitch_ratio = freq / root;
+            let scaled_decay = (mode.decay_sec * ctrl.decay_scale)
+                * pitch_ratio.powf(-ctrl.key_damp).clamp(0.15, 3.0);
+
+            let r = 0.001_f32.powf(1.0 / (scaled_decay * self.sample_rate).max(1.0));
+
+            self.pole_re[i] = r * omega.cos();
+            self.pole_im[i] = r * omega.sin();
+
+            // Pan: fundamental centered, upper modes spread
+            let pan = if i == 0 {
+                0.0
+            } else {
+                let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+                let spread = (i as f32 * 0.618_034).fract() * 0.5 + 0.5;
+                let anchor = ((freq - 120.0) / 600.0).clamp(0.0, 1.0);
+                side * spread * anchor * ctrl.stereo_width
+            };
+
+            let angle = (pan + 1.0) * 0.25 * PI;
+            let sqrt2 = std::f32::consts::SQRT_2;
+            self.gains_l[i] = mode.gain * angle.cos() * sqrt2;
+            self.gains_r[i] = mode.gain * angle.sin() * sqrt2;
+
+            if snap {
+                self.z_re[i] = 0.0;
+                self.z_im[i] = 0.0;
+            }
+        }
+
+        self.quad_spread = ctrl.stereo_width * 0.22;
+    }
 }
