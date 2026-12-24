@@ -279,6 +279,7 @@ fn params_to_profile(
     ModalProfile {
         root_freq_hz,
         modes,
+        fixed_body_modes: vec![],
         mallet_cutoff_hz,
         strike_noise_mix,
         exciter_gain,

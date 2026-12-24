@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 
 pub const SAMPLE_RATE: f32 = 44100.0;
-pub const NUM_MODES: usize = 48;
+pub const NUM_MODES: usize = 46;
 /// 3 global exciter params + 3 per-mode params (freq_detune, decay, gain)
 pub const NUM_PARAMS: usize = 3 + NUM_MODES * 3;
 
@@ -17,6 +17,8 @@ pub struct Mode {
 pub struct ModalProfile {
     pub root_freq_hz: f32,
     pub modes: Vec<Mode>,
+    /// Fixed body cavity modes — stay at constant Hz regardless of MIDI pitch
+    pub fixed_body_modes: Vec<Mode>,
     pub mallet_cutoff_hz: f32,
     pub strike_noise_mix: f32,
     pub exciter_gain: f32,
@@ -24,11 +26,34 @@ pub struct ModalProfile {
 
 impl Default for ModalProfile {
     fn default() -> Self {
-        // Simple metallic bell: root + inharmonic partials
+        // Metallic bell: 44 pitched modes + 4 fixed body cavity modes
         let root = 220.0;
-        let ratios = [1.0, 2.0, 2.98, 4.01, 5.42, 6.81, 8.25, 10.0];
-        let decays = [2.0, 1.5, 1.0, 0.8, 0.6, 0.4, 0.3, 0.2];
-        let gains = [1.0, 0.6, 0.4, 0.3, 0.2, 0.15, 0.1, 0.05];
+
+        // 46 pitched modes with diverse inharmonic ratios (bell-like)
+        let ratios: [f32; 46] = [
+            1.00, 1.50, 2.00, 2.41, 2.98, 3.56, 4.01, 4.49,
+            4.99, 5.42, 5.87, 6.34, 6.81, 7.30, 7.81, 8.25,
+            8.71, 9.20, 9.71, 10.24, 10.79, 11.36, 11.95, 12.56,
+            13.19, 13.84, 14.51, 15.20, 15.91, 16.64, 17.39, 18.16,
+            18.95, 19.76, 20.59, 21.44, 22.31, 23.20, 24.11, 25.04,
+            25.99, 26.96, 27.95, 28.96, 29.99, 31.04,
+        ];
+        let decays: [f32; 46] = [
+            2.5, 2.2, 2.0, 1.8, 1.6, 1.5, 1.4, 1.3,
+            1.2, 1.1, 1.0, 0.95, 0.9, 0.85, 0.8, 0.75,
+            0.7, 0.65, 0.6, 0.55, 0.5, 0.45, 0.4, 0.35,
+            0.32, 0.30, 0.28, 0.26, 0.24, 0.22, 0.20, 0.18,
+            0.16, 0.14, 0.12, 0.10, 0.08, 0.07, 0.06, 0.05,
+            0.04, 0.035, 0.03, 0.025, 0.02, 0.015,
+        ];
+        let gains: [f32; 46] = [
+            1.0, 0.7, 0.5, 0.4, 0.35, 0.3, 0.25, 0.22,
+            0.20, 0.18, 0.16, 0.14, 0.12, 0.11, 0.10, 0.09,
+            0.08, 0.07, 0.06, 0.05, 0.04, 0.035, 0.03, 0.025,
+            0.022, 0.020, 0.018, 0.016, 0.014, 0.012, 0.010, 0.008,
+            0.007, 0.006, 0.005, 0.004, 0.003, 0.002, 0.0015, 0.001,
+            0.0008, 0.0006, 0.0004, 0.0002, 0.0001, 0.00005,
+        ];
 
         let modes = ratios
             .iter()
@@ -41,12 +66,21 @@ impl Default for ModalProfile {
             })
             .collect();
 
+        // 4 fixed body cavity modes — wooden/metallic body resonance that stays constant
+        let fixed_body_modes = vec![
+            Mode { freq_hz: 98.0,  decay_sec: 0.30, gain: 0.45 }, // Helmholtz air mode
+            Mode { freq_hz: 196.0, decay_sec: 0.20, gain: 0.35 }, // top plate
+            Mode { freq_hz: 415.0, decay_sec: 0.12, gain: 0.25 }, // upper bout
+            Mode { freq_hz: 890.0, decay_sec: 0.08, gain: 0.15 }, // lower bout
+        ];
+
         Self {
             root_freq_hz: root,
             modes,
+            fixed_body_modes,
             mallet_cutoff_hz: 4000.0,
             strike_noise_mix: 0.25,
-            exciter_gain: 0.02,
+            exciter_gain: 0.005,
         }
     }
 }
@@ -149,12 +183,20 @@ impl MalletExciter {
 /// - Summing L+R cancels the quadrature term, so mono playback stays clean.
 pub struct ModalVoice {
     sample_rate: f32,
+    // Pitched modes (transpose with MIDI note)
     z_re: Vec<f32>,
     z_im: Vec<f32>,
     pole_re: Vec<f32>,
     pole_im: Vec<f32>,
     gains_l: Vec<f32>,
     gains_r: Vec<f32>,
+    // Fixed body cavity modes (constant Hz regardless of pitch)
+    body_z_re: Vec<f32>,
+    body_z_im: Vec<f32>,
+    body_pole_re: Vec<f32>,
+    body_pole_im: Vec<f32>,
+    body_gains_l: Vec<f32>,
+    body_gains_r: Vec<f32>,
     quad_spread: f32,
     mallet: MalletExciter,
     pub is_active: bool,
@@ -164,6 +206,7 @@ pub struct ModalVoice {
 impl ModalVoice {
     pub fn new(profile: &ModalProfile, sample_rate: f32) -> Self {
         let n = profile.modes.len();
+        let bn = profile.fixed_body_modes.len();
         let mut pole_re = Vec::with_capacity(n);
         let mut pole_im = Vec::with_capacity(n);
         let mut gains_l = Vec::with_capacity(n);
@@ -193,6 +236,26 @@ impl ModalVoice {
             gains_r.push(mode.gain * angle.sin() * sqrt2);
         }
 
+        // Fixed body cavity modes — pan is subtle, centered around stereo image
+        let mut body_pole_re = Vec::with_capacity(bn);
+        let mut body_pole_im = Vec::with_capacity(bn);
+        let mut body_gains_l = Vec::with_capacity(bn);
+        let mut body_gains_r = Vec::with_capacity(bn);
+
+        for (i, mode) in profile.fixed_body_modes.iter().enumerate() {
+            let omega = 2.0 * PI * mode.freq_hz / sample_rate;
+            let r = 0.001_f32.powf(1.0 / (mode.decay_sec * sample_rate).max(1.0));
+            body_pole_re.push(r * omega.cos());
+            body_pole_im.push(r * omega.sin());
+
+            // Body modes have gentle stereo spread
+            let pan = (i as f32 - 1.5) * 0.25; // -0.375 to +0.375
+            let angle = (pan + 1.0) * 0.25 * PI;
+            let sqrt2 = std::f32::consts::SQRT_2;
+            body_gains_l.push(mode.gain * angle.cos() * sqrt2);
+            body_gains_r.push(mode.gain * angle.sin() * sqrt2);
+        }
+
         Self {
             sample_rate,
             z_re: vec![0.0; n],
@@ -201,6 +264,12 @@ impl ModalVoice {
             pole_im,
             gains_l,
             gains_r,
+            body_z_re: vec![0.0; bn],
+            body_z_im: vec![0.0; bn],
+            body_pole_re,
+            body_pole_im,
+            body_gains_l,
+            body_gains_r,
             quad_spread: stereo_width * 0.22,
             mallet: MalletExciter::new(sample_rate),
             is_active: false,
@@ -213,6 +282,8 @@ impl ModalVoice {
         self.release_damping = 1.0;
         self.z_re.fill(0.0);
         self.z_im.fill(0.0);
+        self.body_z_re.fill(0.0);
+        self.body_z_im.fill(0.0);
         self.mallet.note_on(
             velocity,
             3.0,
@@ -237,6 +308,7 @@ impl ModalVoice {
         let mut sum_l = 0.0;
         let mut sum_r = 0.0;
 
+        // Pitched modes (transpose with MIDI note)
         for m in 0..self.z_re.len() {
             let zr = self.z_re[m] * damp;
             let zi = self.z_im[m] * damp;
@@ -263,9 +335,27 @@ impl ModalVoice {
             sum_r += (next_re - quad) * self.gains_r[m];
         }
 
+        // Fixed body cavity modes (constant Hz, excited by same mallet strike)
+        for m in 0..self.body_z_re.len() {
+            let zr = self.body_z_re[m] * damp;
+            let zi = self.body_z_im[m] * damp;
+            let pr = self.body_pole_re[m];
+            let pi = self.body_pole_im[m];
+
+            let next_re = pr * zr - pi * zi + exc * 0.4; // body gets less exciter energy
+            let next_im = pr * zi + pi * zr;
+
+            self.body_z_re[m] = next_re;
+            self.body_z_im[m] = next_im;
+
+            sum_l += next_re * self.body_gains_l[m];
+            sum_r += next_re * self.body_gains_r[m];
+        }
+
         let is_silent = sum_l.abs() + sum_r.abs() < 1e-5
             && self.mallet.noise_env < 1e-5
-            && self.z_re[0].abs() < 1e-5;
+            && self.z_re[0].abs() < 1e-5
+            && self.body_z_re[0].abs() < 1e-5;
 
         if is_silent {
             self.is_active = false;
@@ -276,6 +366,85 @@ impl ModalVoice {
 
     pub fn render_offline(&mut self, num_samples: usize) -> Vec<(f32, f32)> {
         (0..num_samples).map(|_| self.tick()).collect()
+    }
+}
+
+impl ModalVoice {
+    /// Update control parameters without recreating the voice.
+    /// Called at note-on and at control rate (~32 samples) for smooth glides.
+    pub fn update_controls(&mut self, profile: &ModalProfile, ctrl: VoiceControlBlock, snap: bool) {
+        // Apply inharmonicity warp to pitched mode frequencies around root
+        let root = profile.root_freq_hz.max(20.0);
+        let nyquist = self.sample_rate * 0.45;
+
+        for (i, mode) in profile.modes.iter().enumerate() {
+            if i >= self.z_re.len() {
+                break;
+            }
+
+            // Warp ratio around 1.0 using inharmonicity
+            let ratio = mode.freq_hz / root;
+            let warped = 1.0 + (ratio - 1.0) * ctrl.inharmonicity;
+            let freq = (root * warped).clamp(15.0, nyquist);
+
+            let omega = 2.0 * PI * freq / self.sample_rate;
+
+            // Decay scaling: higher pitches decay faster with key_damp
+            let pitch_ratio = freq / root;
+            let scaled_decay = (mode.decay_sec * ctrl.decay_scale)
+                * pitch_ratio.powf(-ctrl.key_damp).clamp(0.15, 3.0);
+
+            let r = 0.001_f32.powf(1.0 / (scaled_decay * self.sample_rate).max(1.0));
+
+            self.pole_re[i] = r * omega.cos();
+            self.pole_im[i] = r * omega.sin();
+
+            // Pan: fundamental centered, upper modes spread
+            let pan = if i == 0 {
+                0.0
+            } else {
+                let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+                let spread = (i as f32 * 0.618_034).fract() * 0.5 + 0.5;
+                let anchor = ((freq - 120.0) / 600.0).clamp(0.0, 1.0);
+                side * spread * anchor * ctrl.stereo_width
+            };
+
+            let angle = (pan + 1.0) * 0.25 * PI;
+            let sqrt2 = std::f32::consts::SQRT_2;
+            self.gains_l[i] = mode.gain * angle.cos() * sqrt2;
+            self.gains_r[i] = mode.gain * angle.sin() * sqrt2;
+
+            if snap {
+                self.z_re[i] = 0.0;
+                self.z_im[i] = 0.0;
+            }
+        }
+
+        // Fixed body cavity modes stay at constant Hz — only update pan/gain, not frequency
+        let sqrt2 = std::f32::consts::SQRT_2;
+        for (i, mode) in profile.fixed_body_modes.iter().enumerate() {
+            if i >= self.body_z_re.len() {
+                break;
+            }
+
+            let omega = 2.0 * PI * mode.freq_hz / self.sample_rate;
+            let r = 0.001_f32.powf(1.0 / (mode.decay_sec * self.sample_rate).max(1.0));
+            self.body_pole_re[i] = r * omega.cos();
+            self.body_pole_im[i] = r * omega.sin();
+
+            // Gentle stereo spread for body modes
+            let pan = (i as f32 - 1.5) * 0.25 * ctrl.stereo_width;
+            let angle = (pan + 1.0) * 0.25 * PI;
+            self.body_gains_l[i] = mode.gain * angle.cos() * sqrt2;
+            self.body_gains_r[i] = mode.gain * angle.sin() * sqrt2;
+
+            if snap {
+                self.body_z_re[i] = 0.0;
+                self.body_z_im[i] = 0.0;
+            }
+        }
+
+        self.quad_spread = ctrl.stereo_width * 0.22;
     }
 }
 
@@ -370,6 +539,7 @@ impl ModalProfile {
         );
         out.exciter_gain = lin(a.exciter_gain, b.exciter_gain, c.exciter_gain, d.exciter_gain);
 
+        // Interpolate pitched modes
         let n = out.modes.len().min(a.modes.len()).min(b.modes.len()).min(c.modes.len()).min(d.modes.len());
         for i in 0..n {
             out.modes[i].freq_hz = log(
@@ -389,6 +559,29 @@ impl ModalProfile {
                 b.modes[i].gain,
                 c.modes[i].gain,
                 d.modes[i].gain,
+            );
+        }
+
+        // Interpolate fixed body cavity modes
+        let bn = out.fixed_body_modes.len().min(a.fixed_body_modes.len()).min(b.fixed_body_modes.len()).min(c.fixed_body_modes.len()).min(d.fixed_body_modes.len());
+        for i in 0..bn {
+            out.fixed_body_modes[i].freq_hz = log(
+                a.fixed_body_modes[i].freq_hz,
+                b.fixed_body_modes[i].freq_hz,
+                c.fixed_body_modes[i].freq_hz,
+                d.fixed_body_modes[i].freq_hz,
+            );
+            out.fixed_body_modes[i].decay_sec = log(
+                a.fixed_body_modes[i].decay_sec,
+                b.fixed_body_modes[i].decay_sec,
+                c.fixed_body_modes[i].decay_sec,
+                d.fixed_body_modes[i].decay_sec,
+            );
+            out.fixed_body_modes[i].gain = lin(
+                a.fixed_body_modes[i].gain,
+                b.fixed_body_modes[i].gain,
+                c.fixed_body_modes[i].gain,
+                d.fixed_body_modes[i].gain,
             );
         }
     }
@@ -413,60 +606,5 @@ impl Default for VoiceControlBlock {
             stereo_width: 0.65,
             inharmonicity: 1.0,
         }
-    }
-}
-
-impl ModalVoice {
-    /// Update control parameters without recreating the voice.
-    /// Called at note-on and at control rate (~32 samples) for smooth glides.
-    pub fn update_controls(&mut self, profile: &ModalProfile, ctrl: VoiceControlBlock, snap: bool) {
-        // Apply inharmonicity warp to mode frequencies around root
-        let root = profile.root_freq_hz.max(20.0);
-        let nyquist = self.sample_rate * 0.45;
-
-        for (i, mode) in profile.modes.iter().enumerate() {
-            if i >= self.z_re.len() {
-                break;
-            }
-
-            // Warp ratio around 1.0 using inharmonicity
-            let ratio = mode.freq_hz / root;
-            let warped = 1.0 + (ratio - 1.0) * ctrl.inharmonicity;
-            let freq = (root * warped).clamp(15.0, nyquist);
-
-            let omega = 2.0 * PI * freq / self.sample_rate;
-
-            // Decay scaling: higher pitches decay faster with key_damp
-            let pitch_ratio = freq / root;
-            let scaled_decay = (mode.decay_sec * ctrl.decay_scale)
-                * pitch_ratio.powf(-ctrl.key_damp).clamp(0.15, 3.0);
-
-            let r = 0.001_f32.powf(1.0 / (scaled_decay * self.sample_rate).max(1.0));
-
-            self.pole_re[i] = r * omega.cos();
-            self.pole_im[i] = r * omega.sin();
-
-            // Pan: fundamental centered, upper modes spread
-            let pan = if i == 0 {
-                0.0
-            } else {
-                let side = if i % 2 == 0 { 1.0 } else { -1.0 };
-                let spread = (i as f32 * 0.618_034).fract() * 0.5 + 0.5;
-                let anchor = ((freq - 120.0) / 600.0).clamp(0.0, 1.0);
-                side * spread * anchor * ctrl.stereo_width
-            };
-
-            let angle = (pan + 1.0) * 0.25 * PI;
-            let sqrt2 = std::f32::consts::SQRT_2;
-            self.gains_l[i] = mode.gain * angle.cos() * sqrt2;
-            self.gains_r[i] = mode.gain * angle.sin() * sqrt2;
-
-            if snap {
-                self.z_re[i] = 0.0;
-                self.z_im[i] = 0.0;
-            }
-        }
-
-        self.quad_spread = ctrl.stereo_width * 0.22;
     }
 }
