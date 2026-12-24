@@ -1,15 +1,16 @@
+use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 
 pub const SAMPLE_RATE: f32 = 44100.0;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Mode {
     pub freq_hz: f32,
     pub decay_sec: f32,
     pub gain: f32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModalProfile {
     pub root_freq_hz: f32,
     pub modes: Vec<Mode>,
