@@ -490,53 +490,98 @@ pub struct MorphBank {
 
 impl Default for MorphBank {
     fn default() -> Self {
-        let bell = ModalProfile::default();
-        let mut metal_bell = bell.clone();
-        metal_bell.mallet_cutoff_hz = 8000.0;
-        metal_bell.strike_noise_mix = 0.6;
-        metal_bell.exciter_gain = 0.05;
+        // Corner A: Small brass bell — high pitch, bright, short decay
+        let bell = ModalProfile {
+            root_freq_hz: 330.0,
+            modes: (0..46).map(|i| {
+                let ratio = 1.0 + (i as f32) * 1.13;
+                Mode {
+                    freq_hz: 330.0 * ratio,
+                    decay_sec: 1.2 / (1.0 + i as f32 * 0.15),
+                    gain: 0.8 / (1.0 + i as f32 * 0.4),
+                }
+            }).collect(),
+            fixed_body_modes: vec![
+                Mode { freq_hz: 220.0, decay_sec: 0.4, gain: 0.5 },
+                Mode { freq_hz: 440.0, decay_sec: 0.25, gain: 0.35 },
+                Mode { freq_hz: 880.0, decay_sec: 0.12, gain: 0.2 },
+                Mode { freq_hz: 1760.0, decay_sec: 0.05, gain: 0.1 },
+            ],
+            mallet_cutoff_hz: 6000.0,
+            strike_noise_mix: 0.3,
+            exciter_gain: 0.04,
+        };
 
-        let mut wood_marimba = bell.clone();
-        wood_marimba.root_freq_hz = 110.0;
-        wood_marimba.mallet_cutoff_hz = 1200.0;
-        wood_marimba.strike_noise_mix = 0.2;
-        wood_marimba.exciter_gain = 0.03;
-        // Warp modes to be more harmonic (marimba-like)
-        for mode in &mut wood_marimba.modes {
-            mode.freq_hz = mode.freq_hz / 220.0 * 110.0;
-            mode.decay_sec = mode.decay_sec * 0.6;
-            mode.gain = mode.gain * 1.5;
-        }
+        // Corner B: Large bronze bell — low pitch, rich, long sustain
+        let metal_bell = ModalProfile {
+            root_freq_hz: 110.0,
+            modes: (0..46).map(|i| {
+                let ratio = 1.0 + (i as f32) * 0.85;
+                Mode {
+                    freq_hz: 110.0 * ratio,
+                    decay_sec: 3.5 / (1.0 + i as f32 * 0.08),
+                    gain: 1.0 / (1.0 + i as f32 * 0.3),
+                }
+            }).collect(),
+            fixed_body_modes: vec![
+                Mode { freq_hz: 55.0, decay_sec: 1.5, gain: 0.6 },
+                Mode { freq_hz: 110.0, decay_sec: 0.9, gain: 0.45 },
+                Mode { freq_hz: 220.0, decay_sec: 0.4, gain: 0.3 },
+                Mode { freq_hz: 440.0, decay_sec: 0.18, gain: 0.15 },
+            ],
+            mallet_cutoff_hz: 4000.0,
+            strike_noise_mix: 0.45,
+            exciter_gain: 0.06,
+        };
 
-        let mut glass_harmonica = bell.clone();
-        glass_harmonica.root_freq_hz = 440.0;
-        glass_harmonica.mallet_cutoff_hz = 15000.0;
-        glass_harmonica.strike_noise_mix = 0.0;
-        glass_harmonica.exciter_gain = 0.08;
-        // Glass has very long, pure decays
-        for mode in &mut glass_harmonica.modes {
-            mode.decay_sec = mode.decay_sec * 3.0;
-            mode.gain = mode.gain * 0.6;
-        }
+        // Corner C: Wooden marimba — harmonic, warm, percussive
+        let wood_marimba = ModalProfile {
+            root_freq_hz: 130.0,
+            modes: (0..46).map(|i| {
+                // Near-harmonic series (1:2:3:4...)
+                let ratio = (i + 1) as f32 * 0.98;
+                Mode {
+                    freq_hz: 130.0 * ratio,
+                    decay_sec: 0.9 / (1.0 + i as f32 * 0.25),
+                    gain: 0.7 / (1.0 + i as f32 * 0.35),
+                }
+            }).collect(),
+            fixed_body_modes: vec![
+                Mode { freq_hz: 65.0, decay_sec: 0.3, gain: 0.5 },
+                Mode { freq_hz: 130.0, decay_sec: 0.18, gain: 0.4 },
+                Mode { freq_hz: 260.0, decay_sec: 0.1, gain: 0.25 },
+                Mode { freq_hz: 520.0, decay_sec: 0.05, gain: 0.12 },
+            ],
+            mallet_cutoff_hz: 1500.0,
+            strike_noise_mix: 0.15,
+            exciter_gain: 0.03,
+        };
 
-        let mut membrane_drum = bell.clone();
-        membrane_drum.root_freq_hz = 60.0;
-        membrane_drum.mallet_cutoff_hz = 800.0;
-        membrane_drum.strike_noise_mix = 0.8;
-        membrane_drum.exciter_gain = 0.1;
-        // Drum has very short, thumpy decays
-        for mode in &mut membrane_drum.modes {
-            mode.decay_sec = mode.decay_sec * 0.15;
-            mode.gain = mode.gain * 0.8;
-        }
+        // Corner D: Crystal wine glass — inharmonic, very long, shimmering
+        let glass_harmonica = ModalProfile {
+            root_freq_hz: 440.0,
+            modes: (0..46).map(|i| {
+                // Inharmonic glass ratios
+                let ratio = 1.0 + (i as f32) * 1.45;
+                Mode {
+                    freq_hz: 440.0 * ratio,
+                    decay_sec: 6.0 / (1.0 + i as f32 * 0.06),
+                    gain: 0.5 / (1.0 + i as f32 * 0.5),
+                }
+            }).collect(),
+            fixed_body_modes: vec![
+                Mode { freq_hz: 330.0, decay_sec: 2.0, gain: 0.4 },
+                Mode { freq_hz: 660.0, decay_sec: 1.2, gain: 0.3 },
+                Mode { freq_hz: 1320.0, decay_sec: 0.6, gain: 0.2 },
+                Mode { freq_hz: 2640.0, decay_sec: 0.25, gain: 0.1 },
+            ],
+            mallet_cutoff_hz: 12000.0,
+            strike_noise_mix: 0.05,
+            exciter_gain: 0.08,
+        };
 
         Self {
-            corners: [
-                bell,
-                metal_bell,
-                wood_marimba,
-                glass_harmonica,
-            ],
+            corners: [bell, metal_bell, wood_marimba, glass_harmonica],
             labels: ["Bell".into(), "Metal".into(), "Marimba".into(), "Glass".into()],
         }
     }
