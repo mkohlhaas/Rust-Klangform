@@ -11,9 +11,8 @@ use std::f32::consts::PI;
 use std::path::Path;
 use std::sync::Arc;
 
-const NUM_MODES: usize = 48;
 /// 3 global exciter params + 3 per-mode params (freq_detune, decay, gain)
-const NUM_PARAMS: usize = 3 + NUM_MODES * 3;
+const NUM_PARAMS: usize = 3 + dsp_core::NUM_MODES * 3;
 /// Population size per generation
 const LAMB: usize = 32;
 
@@ -242,12 +241,12 @@ fn params_to_profile(
     seed_gains: &[f32],
 ) -> ModalProfile {
     // Global exciter params (indices 0..3)
-    let exciter_gain = 0.02 * (50.0_f32).powf(params[0] as f32);
+    let exciter_gain = 0.003 * (10.0_f32).powf(params[0] as f32);
     let mallet_cutoff_hz = 250.0 * (16000.0 / 250.0_f32).powf(params[1] as f32);
     let strike_noise_mix = params[2] as f32;
 
-    let mut modes = Vec::with_capacity(NUM_MODES);
-    for i in 0..NUM_MODES {
+    let mut modes = Vec::with_capacity(dsp_core::NUM_MODES);
+    for i in 0..dsp_core::NUM_MODES {
         let base = 3 + i * 3;
         // Allow +/- 12% fine detuning around the FFT-seeded peak frequency
         let detune = 0.88 + 0.24 * (params[base] as f32);
@@ -257,7 +256,7 @@ fn params_to_profile(
         let d = 0.008 * (6.0 / 0.008_f32).powf(params[base + 1] as f32);
 
         // Gain multiplier around the FFT peak amplitude
-        let g = seed_gains[i] * (0.01 * (200.0_f32).powf(params[base + 2] as f32));
+        let g = seed_gains[i] * (0.002 * (50.0_f32).powf(params[base + 2] as f32));
 
         modes.push(dsp_core::Mode {
             freq_hz: f,
@@ -295,14 +294,14 @@ fn main() {
     let (target_audio, sample_rate) = load_wav_mono(Path::new(&wav_path)).expect("Failed to load WAV");
     let target_features = TargetFeatures::new(&target_audio, sample_rate);
 
-    let (seed_freqs, seed_gains) = extract_initial_modes(&target_audio, sample_rate, NUM_MODES);
+    let (seed_freqs, seed_gains) = extract_initial_modes(&target_audio, sample_rate, dsp_core::NUM_MODES);
     println!(
         "Loaded {} ({} samples @ {} Hz, {} threads, {} modes)",
         wav_path,
         target_audio.len(),
         sample_rate,
         rayon::current_num_threads(),
-        NUM_MODES
+        dsp_core::NUM_MODES
     );
     println!("Seed fundamental ~{:.1} Hz", seed_freqs[0]);
 

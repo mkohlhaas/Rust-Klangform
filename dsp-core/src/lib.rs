@@ -355,7 +355,7 @@ impl ModalVoice {
         let is_silent = sum_l.abs() + sum_r.abs() < 1e-5
             && self.mallet.noise_env < 1e-5
             && self.z_re[0].abs() < 1e-5
-            && self.body_z_re[0].abs() < 1e-5;
+            && (self.body_z_re.is_empty() || self.body_z_re[0].abs() < 1e-5);
 
         if is_silent {
             self.is_active = false;
