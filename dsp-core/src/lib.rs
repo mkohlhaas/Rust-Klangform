@@ -364,6 +364,32 @@ impl ModalVoice {
         (sum_l, sum_r)
     }
 
+    /// Accumulate per-mode visualization data into the provided frame.
+    /// Called once per audio buffer from the plugin's process() loop.
+    pub fn accumulate_visualizer(&self, frame: &mut ModalVisualizerFrame, is_primary: bool) {
+        if !self.is_active {
+            return;
+        }
+
+        let sample_rate = self.sample_rate;
+
+        for m in 0..self.z_re.len().min(frame.energies.len()) {
+            // Instantaneous amplitude of complex resonator state z = z_re + i*z_im
+            let mag = (self.z_re[m] * self.z_re[m] + self.z_im[m] * self.z_im[m]).sqrt();
+            let avg_gain = 0.5 * (self.gains_l[m] + self.gains_r[m]);
+            frame.energies[m] += mag * avg_gain * 4.0;
+
+            if is_primary {
+                // Recover frequency from complex pole angle: omega = atan2(pole_im, pole_re)
+                let omega = self.pole_im[m].atan2(self.pole_re[m]).abs();
+                frame.freqs_hz[m] = omega * sample_rate / (2.0 * PI);
+
+                let total_lr = (self.gains_l[m] + self.gains_r[m]).max(1e-6);
+                frame.pans[m] = (self.gains_r[m] - self.gains_l[m]) / total_lr;
+            }
+        }
+    }
+
     pub fn render_offline(&mut self, num_samples: usize) -> Vec<(f32, f32)> {
         (0..num_samples).map(|_| self.tick()).collect()
     }
@@ -583,6 +609,25 @@ impl Default for MorphBank {
         Self {
             corners: [bell, metal_bell, wood_marimba, glass_harmonica],
             labels: ["Bell".into(), "Metal".into(), "Marimba".into(), "Glass".into()],
+        }
+    }
+}
+
+/// Real-time modal spectrum visualization frame.
+/// Published once per audio buffer (~60 FPS) via TripleBuffer for the egui editor.
+#[derive(Clone, Copy, Debug)]
+pub struct ModalVisualizerFrame {
+    pub freqs_hz: [f32; 48],
+    pub energies: [f32; 48],
+    pub pans: [f32; 48],
+}
+
+impl Default for ModalVisualizerFrame {
+    fn default() -> Self {
+        Self {
+            freqs_hz: [0.0; 48],
+            energies: [0.0; 48],
+            pans: [0.0; 48],
         }
     }
 }

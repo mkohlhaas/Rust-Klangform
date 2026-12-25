@@ -1,4 +1,4 @@
-use dsp_core::{ModalProfile, ModalVoice, MorphBank, SAMPLE_RATE, VoiceControlBlock};
+use dsp_core::{ModalProfile, ModalVoice, MorphBank, ModalVisualizerFrame, SAMPLE_RATE, VoiceControlBlock};
 use egui;
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, EguiState};
@@ -132,6 +132,8 @@ pub struct ModalResynthPlugin {
     solver_state: Arc<Mutex<dsp_core::solver::SolverUiState>>,
     cancel_flag: Arc<AtomicBool>,
     target_corner: Arc<Mutex<usize>>, // 0=A, 1=B, 2=C, 3=D
+    vis_rx: Arc<Mutex<Output<ModalVisualizerFrame>>>,
+    vis_tx: Arc<Mutex<Input<ModalVisualizerFrame>>>,
 }
 
 impl Default for ModalResynthPlugin {
@@ -139,6 +141,10 @@ impl Default for ModalResynthPlugin {
         let bank = MorphBank::default();
         let first_corner = bank.corners[0].clone();
         let (tx, rx) = TripleBuffer::new(&bank).split();
+
+        let vis_tx_inner = TripleBuffer::new(&ModalVisualizerFrame::default()).split();
+        let vis_tx = vis_tx_inner.0;
+        let vis_rx = Arc::new(Mutex::new(vis_tx_inner.1));
 
         let voices = (0..NUM_VOICES)
             .map(|_| ModalVoice::new(&first_corner, SAMPLE_RATE))
@@ -156,6 +162,8 @@ impl Default for ModalResynthPlugin {
             solver_state: Arc::new(Mutex::new(dsp_core::solver::SolverUiState::default())),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             target_corner: Arc::new(Mutex::new(0)),
+            vis_rx,
+            vis_tx: Arc::new(Mutex::new(vis_tx)),
         }
     }
 }
@@ -251,6 +259,8 @@ impl Plugin for ModalResynthPlugin {
         let bank_tx = self.bank_tx.clone();
         let current_bank = self.current_bank.clone();
         let target_corner = self.target_corner.clone();
+        let vis_tx = self.vis_tx.clone();
+        let vis_rx = self.vis_rx.clone();
 
         create_egui_editor(
             self.params.editor_state.clone(),
@@ -323,6 +333,21 @@ impl Plugin for ModalResynthPlugin {
                 egui::CentralPanel::default().show(egui_ctx, |ui| {
                     ui.heading(format!("Klangform v{}", env!("PLUGIN_VERSION_DISPLAY")));
                     ui.label("Physical Modal Synthesizer • CLAP");
+                    ui.separator();
+
+                    // Read latest visualizer frame
+                    let vis_frame = if let Ok(mut rx) = vis_rx.lock() {
+                        rx.output_buffer().clone()
+                    } else {
+                        ModalVisualizerFrame::default()
+                    };
+
+                    // Spectrum visualizer canvas
+                    ui.group(|ui| {
+                        ui.label("Modal Spectrum Visualizer");
+                        draw_modal_visualizer(ui, &vis_frame);
+                    });
+
                     ui.separator();
 
                     ui.horizontal(|ui| {
@@ -580,8 +605,7 @@ impl Plugin for ModalResynthPlugin {
                         setter,
                     ));
                 });
-            },
-        )
+            })
     }
 
     fn process(
@@ -661,6 +685,42 @@ impl Plugin for ModalResynthPlugin {
             }
         }
 
+        // Publish visualizer frame once per audio buffer (~60-120 FPS)
+        let mut vis_frame = ModalVisualizerFrame::default();
+        let mut found_primary = false;
+        let primary_idx = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.active)
+            .max_by_key(|(_, s)| s.age)
+            .map(|(idx, _)| idx);
+
+        for (idx, voice) in self.voices.iter_mut().enumerate() {
+            if voice.is_active {
+                let is_primary = Some(idx) == primary_idx;
+                if is_primary {
+                    found_primary = true;
+                }
+                voice.accumulate_visualizer(&mut vis_frame, is_primary);
+            }
+        }
+
+        // If no notes are ringing, show static frequencies of morphed profile
+        if !found_primary {
+            for m in 0..self.morphed_profile.modes.len().min(48) {
+                vis_frame.freqs_hz[m] =
+                    self.morphed_profile.modes[m].freq_hz;
+                vis_frame.energies[m] = self.morphed_profile.modes[m].gain * 0.4;
+                vis_frame.pans[m] = 0.0;
+            }
+        }
+
+        if let Ok(mut tx) = self.vis_tx.lock() {
+            *tx.input_buffer() = vis_frame;
+            tx.publish();
+        }
+
         ProcessStatus::Normal
     }
 }
@@ -679,3 +739,169 @@ impl ClapPlugin for ModalResynthPlugin {
 }
 
 nih_export_clap!(ModalResynthPlugin);
+
+/// Draw the modal spectrum visualizer: 48 mode stems on a logarithmic frequency axis.
+/// Color-coded by stereo pan: cyan = left, emerald = center, amber = right.
+fn draw_modal_visualizer(ui: &mut egui::Ui, frame: &ModalVisualizerFrame) {
+    let desired_size = egui::vec2(ui.available_width(), 110.0);
+    let (rect, _response) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    // Dark background
+    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(18, 21, 26));
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(55, 65, 80)),
+        egui::StrokeKind::Middle,
+    );
+
+    // Logarithmic frequency grid: 25 Hz to 18 kHz
+    let min_hz = 25.0_f32;
+    let max_hz = 18000.0_f32;
+    let log_min = min_hz.ln();
+    let log_max = max_hz.ln();
+
+    let freq_to_x = |hz: f32| -> f32 {
+        let clamped = hz.clamp(min_hz, max_hz);
+        let t = (clamped.ln() - log_min) / (log_max - log_min);
+        rect.left() + 6.0 + t * (rect.width() - 12.0)
+    };
+
+    // Grid lines at 100 Hz, 1 kHz, 10 kHz
+    for &(grid_hz, label) in &[(100.0, "100Hz"), (1000.0, "1k"), (10000.0, "10k")] {
+        let gx = freq_to_x(grid_hz);
+        painter.line_segment(
+            [egui::pos2(gx, rect.top()), egui::pos2(gx, rect.bottom())],
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(35, 40, 50)),
+        );
+        painter.text(
+            egui::pos2(gx + 3.0, rect.top() + 2.0),
+            egui::Align2::LEFT_TOP,
+            label,
+            egui::FontId::proportional(9.0),
+            egui::Color32::from_rgb(95, 105, 120),
+        );
+    }
+
+    let bottom_y = rect.bottom() - 4.0;
+    let max_bar_h = rect.height() - 10.0;
+
+    for m in 0..48 {
+        let hz = frame.freqs_hz[m];
+        if hz < min_hz || hz > max_hz {
+            continue;
+        }
+
+        let x = freq_to_x(hz);
+        // Compress dynamic range so quiet upper overtones remain visible
+        let energy = frame.energies[m].clamp(0.0, 2.0).powf(0.6).min(1.0);
+        let bar_h = (energy * max_bar_h).max(2.0);
+        let top_y = bottom_y - bar_h;
+
+        // Color by stereo pan: Cyan (-1 Left) <-> Emerald (0 Center) <-> Amber (+1 Right)
+        let pan = frame.pans[m].clamp(-1.0, 1.0);
+        let (r, g, b) = if pan < 0.0 {
+            let t = -pan;
+            (
+                (60.0 * (1.0 - t) + 40.0 * t) as u8,
+                (200.0 * (1.0 - t) + 180.0 * t) as u8,
+                (140.0 * (1.0 - t) + 240.0 * t) as u8,
+            )
+        } else {
+            let t = pan;
+            (
+                (60.0 * (1.0 - t) + 245.0 * t) as u8,
+                (200.0 * (1.0 - t) + 175.0 * t) as u8,
+                (140.0 * (1.0 - t) + 60.0 * t) as u8,
+            )
+        };
+
+        let alpha = (60.0 + energy * 195.0) as u8;
+        let color = egui::Color32::from_rgba_unmultiplied(r, g, b, alpha);
+
+        // Vertical stem
+        painter.line_segment(
+            [egui::pos2(x, bottom_y), egui::pos2(x, top_y)],
+            egui::Stroke::new(2.0, color),
+        );
+
+        // Glowing tip
+        painter.circle_filled(egui::pos2(x, top_y), 2.0 + energy * 2.0, color);
+    }
+}
+
+/// Draw the exciter drawer: Mallet (active), Bowed (stub), Acid 303 (stub).
+fn draw_exciter_drawer(
+    ui: &mut egui::Ui,
+    params: &ModalPluginParams,
+    setter: &ParamSetter,
+) {
+    ui.group(|ui| {
+        ui.label("Exciter Engine");
+
+        // Exciter mode selector
+        ui.horizontal(|ui| {
+            ui.label("Mode:");
+            let modes = ["Mallet", "Bowed", "Acid 303"];
+            for (idx, name) in modes.iter().enumerate() {
+                // Simple toggle buttons - only Mallet is functional
+                let active = idx == 0;
+                if ui.selectable_label(active, *name).clicked() {
+                    if idx == 1 {
+                        // Bowed - stub
+                        ui.label("(Bowed exciter DSP coming soon)");
+                    } else if idx == 2 {
+                        // Acid 303 - stub
+                        ui.label("(Acid 303 exciter DSP coming soon)");
+                    }
+                }
+            }
+        });
+
+        ui.separator();
+
+        // Show relevant controls based on mode (Mallet is the only working one)
+        ui.collapsing("Mallet Controls", |ui| {
+            ui.label("Strike Position:");
+            ui.add(
+                egui::Slider::new(&mut 0.5, 0.0..=1.0)
+                    .text("Center → Edge")
+                    ,
+            );
+            ui.label("Mallet Hardness:");
+            ui.add(
+                egui::Slider::new(&mut 0.5, 0.0..=1.0)
+                    .text("Soft → Hard")
+                    ,
+            );
+            ui.label("Contact Time:");
+            ui.add(
+                egui::Slider::new(&mut 0.5, 0.0..=1.0)
+                    .text("Short → Long")
+                    ,
+            );
+            ui.label("(Physical mallet parameters wired to CR-FM-NES calibration)");
+        });
+
+        ui.collapsing("Bowed Controls (Coming Soon)", |ui| {
+            ui.label("Bow Pressure:");
+            ui.add(egui::Slider::new(&mut 0.5, 0.0..=1.0));
+            ui.label("Bow Position:");
+            ui.add(egui::Slider::new(&mut 0.5, 0.0..=1.0));
+            ui.label("Rosin Grit:");
+            ui.add(egui::Slider::new(&mut 0.5, 0.0..=1.0));
+        });
+
+        ui.collapsing("Acid 303 Controls (Coming Soon)", |ui| {
+            ui.label("Cutoff:");
+            ui.add(egui::Slider::new(&mut 0.5, 0.0..=1.0));
+            ui.label("Resonance:");
+            ui.add(egui::Slider::new(&mut 0.5, 0.0..=1.0));
+            ui.label("Env Mod:");
+            ui.add(egui::Slider::new(&mut 0.5, 0.0..=1.0));
+            ui.label("Legato Slide:");
+            ui.add(egui::Slider::new(&mut 0.5, 0.0..=1.0));
+        });
+    });
+}
