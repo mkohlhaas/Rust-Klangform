@@ -207,7 +207,12 @@ impl Plugin for ModalResynthPlugin {
     const VENDOR: &'static str = "Personal Use";
     const URL: &'static str = "";
     const EMAIL: &'static str = "";
-    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+    const VERSION: &'static str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("PLUGIN_GIT_HASH"),
+    ")"
+);
 
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
         main_input_channels: None,

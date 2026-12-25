@@ -493,19 +493,51 @@ impl Default for MorphBank {
         let bell = ModalProfile::default();
         let mut metal_bell = bell.clone();
         metal_bell.mallet_cutoff_hz = 8000.0;
-        metal_bell.strike_noise_mix = 0.5;
+        metal_bell.strike_noise_mix = 0.6;
+        metal_bell.exciter_gain = 0.05;
 
-        let mut wood_bell = bell.clone();
-        wood_bell.mallet_cutoff_hz = 1500.0;
-        wood_bell.strike_noise_mix = 0.1;
+        let mut wood_marimba = bell.clone();
+        wood_marimba.root_freq_hz = 110.0;
+        wood_marimba.mallet_cutoff_hz = 1200.0;
+        wood_marimba.strike_noise_mix = 0.2;
+        wood_marimba.exciter_gain = 0.03;
+        // Warp modes to be more harmonic (marimba-like)
+        for mode in &mut wood_marimba.modes {
+            mode.freq_hz = mode.freq_hz / 220.0 * 110.0;
+            mode.decay_sec = mode.decay_sec * 0.6;
+            mode.gain = mode.gain * 1.5;
+        }
 
-        let mut glass_bell = bell.clone();
-        glass_bell.mallet_cutoff_hz = 12000.0;
-        glass_bell.strike_noise_mix = 0.05;
+        let mut glass_harmonica = bell.clone();
+        glass_harmonica.root_freq_hz = 440.0;
+        glass_harmonica.mallet_cutoff_hz = 15000.0;
+        glass_harmonica.strike_noise_mix = 0.0;
+        glass_harmonica.exciter_gain = 0.08;
+        // Glass has very long, pure decays
+        for mode in &mut glass_harmonica.modes {
+            mode.decay_sec = mode.decay_sec * 3.0;
+            mode.gain = mode.gain * 0.6;
+        }
+
+        let mut membrane_drum = bell.clone();
+        membrane_drum.root_freq_hz = 60.0;
+        membrane_drum.mallet_cutoff_hz = 800.0;
+        membrane_drum.strike_noise_mix = 0.8;
+        membrane_drum.exciter_gain = 0.1;
+        // Drum has very short, thumpy decays
+        for mode in &mut membrane_drum.modes {
+            mode.decay_sec = mode.decay_sec * 0.15;
+            mode.gain = mode.gain * 0.8;
+        }
 
         Self {
-            corners: [bell, metal_bell, wood_bell, glass_bell],
-            labels: ["Bell".into(), "Metal".into(), "Wood".into(), "Glass".into()],
+            corners: [
+                bell,
+                metal_bell,
+                wood_marimba,
+                glass_harmonica,
+            ],
+            labels: ["Bell".into(), "Metal".into(), "Marimba".into(), "Glass".into()],
         }
     }
 }

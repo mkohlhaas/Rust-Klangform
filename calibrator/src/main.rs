@@ -241,7 +241,7 @@ fn params_to_profile(
     seed_gains: &[f32],
 ) -> ModalProfile {
     // Global exciter params (indices 0..3)
-    let exciter_gain = 0.02 * (20.0_f32).powf(params[0] as f32);
+    let exciter_gain = 0.05 * (50.0_f32).powf(params[0] as f32);
     let mallet_cutoff_hz = 250.0 * (16000.0 / 250.0_f32).powf(params[1] as f32);
     let strike_noise_mix = params[2] as f32;
 
