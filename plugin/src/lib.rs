@@ -321,7 +321,7 @@ impl Plugin for ModalResynthPlugin {
                 }
 
                 egui::CentralPanel::default().show(egui_ctx, |ui| {
-                    ui.heading("Klangform");
+                    ui.heading(format!("Klangform v{}", env!("PLUGIN_VERSION_DISPLAY")));
                     ui.label("Physical Modal Synthesizer • CLAP");
                     ui.separator();
 
