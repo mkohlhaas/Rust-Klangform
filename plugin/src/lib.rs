@@ -302,22 +302,14 @@ impl Plugin for ModalResynthPlugin {
                         move |prof| {
                             if let Ok(mut tx) = bank_tx_clone.lock() {
                                 let mut bank = (*tx.input_buffer()).clone();
-                                bank.corners = [
-                                    prof.clone(),
-                                    prof.clone(),
-                                    prof.clone(),
-                                    prof.clone(),
-                                ];
-                                bank.labels = [
-                                    "Instant".into(),
-                                    "Instant".into(),
-                                    "Instant".into(),
-                                    "Instant".into(),
-                                ];
+                                // Only update Corner A with the new fitted profile
+                                bank.corners[0] = prof.clone();
+                                bank.labels[0] = "Instant".into();
                                 tx.publish();
                             }
                             if let Ok(mut cb) = current_bank_clone.lock() {
-                                *cb = bank_all_corners(prof.clone());
+                                cb.corners[0] = prof.clone();
+                                cb.labels[0] = "Instant".into();
                             }
                         },
                     );
@@ -366,22 +358,13 @@ impl Plugin for ModalResynthPlugin {
                                     move |prof| {
                                         if let Ok(mut tx) = bank_tx_clone.lock() {
                                             let mut bank = (*tx.input_buffer()).clone();
-                                            bank.corners = [
-                                                prof.clone(),
-                                                prof.clone(),
-                                                prof.clone(),
-                                                prof.clone(),
-                                            ];
-                                            bank.labels = [
-                                                "Instant".into(),
-                                                "Instant".into(),
-                                                "Instant".into(),
-                                                "Instant".into(),
-                                            ];
+                                            bank.corners[0] = prof.clone();
+                                            bank.labels[0] = "Instant".into();
                                             tx.publish();
                                         }
                                         if let Ok(mut cb) = current_bank_clone.lock() {
-                                            *cb = bank_all_corners(prof.clone());
+                                            cb.corners[0] = prof.clone();
+                                            cb.labels[0] = "Instant".into();
                                         }
                                     },
                                 );
@@ -691,20 +674,3 @@ impl ClapPlugin for ModalResynthPlugin {
 }
 
 nih_export_clap!(ModalResynthPlugin);
-
-fn bank_all_corners(profile: ModalProfile) -> MorphBank {
-    MorphBank {
-        corners: [
-            profile.clone(),
-            profile.clone(),
-            profile.clone(),
-            profile,
-        ],
-        labels: [
-            "Instant".into(),
-            "Instant".into(),
-            "Instant".into(),
-            "Instant".into(),
-        ],
-    }
-}

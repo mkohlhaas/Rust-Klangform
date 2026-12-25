@@ -491,9 +491,21 @@ pub struct MorphBank {
 impl Default for MorphBank {
     fn default() -> Self {
         let bell = ModalProfile::default();
+        let mut metal_bell = bell.clone();
+        metal_bell.mallet_cutoff_hz = 8000.0;
+        metal_bell.strike_noise_mix = 0.5;
+
+        let mut wood_bell = bell.clone();
+        wood_bell.mallet_cutoff_hz = 1500.0;
+        wood_bell.strike_noise_mix = 0.1;
+
+        let mut glass_bell = bell.clone();
+        glass_bell.mallet_cutoff_hz = 12000.0;
+        glass_bell.strike_noise_mix = 0.05;
+
         Self {
-            corners: [bell.clone(), bell.clone(), bell.clone(), bell],
-            labels: ["A".into(), "B".into(), "C".into(), "D".into()],
+            corners: [bell, metal_bell, wood_bell, glass_bell],
+            labels: ["Bell".into(), "Metal".into(), "Wood".into(), "Glass".into()],
         }
     }
 }
